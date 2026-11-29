@@ -2231,10 +2231,16 @@ def _release_never_arrived(db: Session, booking: Booking, folios: list, user) ->
             _void_charge_row(db, c, "Room never arrived - released at the last check-out", user)
             voided = round(voided + float(c.amount or 0), 2)
         if voided > 0:
-            match = next((x for x in db.query(FolioCharge).filter(
+            # v8z.4 (owner, prod #1746 room 58): the desk types discounts in whole rupees, so the
+            # workaround for two never-arrived rooms worth Rs 6,930 was a Rs 6,929 discount. Exact
+            # matching missed it, the nights were reversed AND the discount stayed, and checkout
+            # refused with "Guest has overpaid Rs 6,930". Match within a rupee, exact first.
+            _discounts = db.query(FolioCharge).filter(
                 FolioCharge.folio_id.in_(fids), FolioCharge.type == "discount",
-                FolioCharge.void.is_(False), FolioCharge.reversal_of_id.is_(None)).all()
-                if abs(float(x.amount or 0) + voided) < 0.01), None)
+                FolioCharge.void.is_(False), FolioCharge.reversal_of_id.is_(None)).order_by(
+                FolioCharge.id).all()
+            _near = [x for x in _discounts if abs(float(x.amount or 0) + voided) <= 1.0]
+            match = min(_near, key=lambda x: abs(float(x.amount or 0) + voided), default=None)
             if match is not None:
                 _void_charge_row(db, match, "Discount for a room that never arrived - reversed with it", user)
     _ts = clock.now_utc()

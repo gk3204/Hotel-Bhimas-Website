@@ -183,26 +183,67 @@ def _guest_name(db, num, guest_id):
     return g.name if g else None
 
 
-def _conversation_numbers(db):
+# v8z.4 (owner, 29 Nov, prod room 58): the owners' own WhatsApp threads were listed in the desk
+# inbox - an owner had replied once, which made their number a "conversation" - and that thread
+# carries every approval code ("872149 is your Hotel Bhimas approval code"), fraud alert and
+# report the hotel sends the owner. Reception read the codes there and approved its own
+# discounts. Only an admin login may see the owners' threads or owner-only messages.
+OWNER_ONLY_TEMPLATES = frozenset({
+    "owner_otp", "owner_approval_request", "fraud_alert", "cash_variance", "daily_digest",
+    "operational_summary", "daily_report_doc", "weekly_report_doc", "complaint_escalation",
+})
+
+
+def _is_admin(user) -> bool:
+    return (user or {}).get("role") == "admin"
+
+
+def _hidden_numbers(db, user) -> set:
+    """Owner numbers a non-admin login must never see (empty for admin)."""
+    return set() if _is_admin(user) else set(wa.owner_numbers(db))
+
+
+def _visible_query(db, user):
+    """WhatsAppMessage query with everything this login may not see filtered out."""
+    q = db.query(WhatsAppMessage)
+    if not _is_admin(user):
+        hidden = _hidden_numbers(db, user)
+        if hidden:
+            q = q.filter(WhatsAppMessage.to_number.notin_(hidden))
+        q = q.filter(func.coalesce(WhatsAppMessage.template, "").notin_(OWNER_ONLY_TEMPLATES))
+    return q
+
+
+def _refuse_owner_number(db, user, num):
+    if num in _hidden_numbers(db, user):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+
+def _conversation_numbers(db, user=None):
     """Numbers that are real staff conversations: any inbound, OR any staff-sent outbound
-    (sent_by set). Automated one-way blasts (OTP/confirmations) never appear on their own."""
+    (sent_by set). Automated one-way blasts (OTP/confirmations) never appear on their own.
+    v8z.4: the owners' numbers are left out for a non-admin login."""
     nums = {r[0] for r in db.query(WhatsAppMessage.to_number)
             .filter(WhatsAppMessage.direction == "in").distinct()}
     nums |= {r[0] for r in db.query(WhatsAppMessage.to_number)
              .filter(WhatsAppMessage.direction == "out",
                      WhatsAppMessage.sent_by.isnot(None)).distinct()}
-    return [n for n in nums if n]
+    hidden = _hidden_numbers(db, user) if user is not None else set()
+    return [n for n in nums if n and n not in hidden]
 
 
 @router.get("/conversations")
 def list_conversations_ep(db: Session = Depends(get_db), user=Depends(require_reception_or_admin)):
     """Conversation list: one row per customer number, newest activity first, with unread counts."""
-    nums = _conversation_numbers(db)
+    nums = _conversation_numbers(db, user)
     if not nums:
         return {"data": []}
-    last_ids = dict(db.query(WhatsAppMessage.to_number, func.max(WhatsAppMessage.id))
-                    .filter(WhatsAppMessage.to_number.in_(nums))
-                    .group_by(WhatsAppMessage.to_number).all())
+    _last_q = db.query(WhatsAppMessage.to_number, func.max(WhatsAppMessage.id)).filter(
+        WhatsAppMessage.to_number.in_(nums))
+    if not _is_admin(user):   # v8z.4: the preview line is never an owner-only message
+        _last_q = _last_q.filter(
+            func.coalesce(WhatsAppMessage.template, "").notin_(OWNER_ONLY_TEMPLATES))
+    last_ids = dict(_last_q.group_by(WhatsAppMessage.to_number).all())
     last_rows = {m.to_number: m for m in db.query(WhatsAppMessage)
                  .filter(WhatsAppMessage.id.in_(list(last_ids.values()))).all()}
     unread = dict(db.query(WhatsAppMessage.to_number, func.count(WhatsAppMessage.id))
@@ -237,7 +278,8 @@ def get_conversation_ep(phone: str, db: Session = Depends(get_db),
                         user=Depends(require_reception_or_admin)):
     """The full thread (in + out, chronological) for one number, plus the 24h-window state."""
     num = wa.normalize_number(phone) or phone
-    rows = (db.query(WhatsAppMessage).filter(WhatsAppMessage.to_number == num)
+    _refuse_owner_number(db, user, num)   # v8z.4
+    rows = (_visible_query(db, user).filter(WhatsAppMessage.to_number == num)
             .order_by(WhatsAppMessage.id.asc()).all())
     ok, expires = wa.within_window(db, num)
     gid = next((m.guest_id for m in reversed(rows) if m.guest_id), None)
@@ -268,6 +310,7 @@ def mark_conversation_read_ep(phone: str, db: Session = Depends(get_db),
                               user=Depends(require_reception_or_admin)):
     """Mark a conversation read up to its latest message (clears its unread badge)."""
     num = wa.normalize_number(phone) or phone
+    _refuse_owner_number(db, user, num)   # v8z.4
     _mark_read(db, num, _resolve_user_id(db, user))
     return {"phone": num, "ok": True}
 
@@ -280,6 +323,7 @@ def reply_conversation_ep(phone: str, data: WhatsAppReplyRequest, db: Session = 
     num = wa.normalize_number(phone)
     if not num:
         raise HTTPException(status_code=400, detail="Invalid phone number")
+    _refuse_owner_number(db, user, num)   # v8z.4: the owners' thread is not the desk's to write in
     uid = _resolve_user_id(db, user)
     if data.template:
         if not get_template(data.template):
@@ -344,12 +388,15 @@ def webhook_health_ep(db: Session = Depends(get_db), user=Depends(require_recept
 @router.get("/unread-count")
 def unread_count_ep(db: Session = Depends(get_db), user=Depends(require_reception_or_admin)):
     """Total unread inbound messages across all conversations (for the nav badge)."""
-    total = (db.query(func.count(WhatsAppMessage.id))
-             .outerjoin(WhatsAppConversationRead,
-                        WhatsAppConversationRead.phone == WhatsAppMessage.to_number)
-             .filter(WhatsAppMessage.direction == "in",
-                     WhatsAppMessage.id > func.coalesce(WhatsAppConversationRead.last_read_message_id, 0))
-             .scalar()) or 0
+    q = (db.query(func.count(WhatsAppMessage.id))
+         .outerjoin(WhatsAppConversationRead,
+                    WhatsAppConversationRead.phone == WhatsAppMessage.to_number)
+         .filter(WhatsAppMessage.direction == "in",
+                 WhatsAppMessage.id > func.coalesce(WhatsAppConversationRead.last_read_message_id, 0)))
+    hidden = _hidden_numbers(db, user)   # v8z.4: an owner's reply is not a desk unread
+    if hidden:
+        q = q.filter(WhatsAppMessage.to_number.notin_(hidden))
+    total = q.scalar() or 0
     return {"unread": int(total)}
 
 
