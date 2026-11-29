@@ -187,30 +187,32 @@ def _guest_name(db, num, guest_id):
 # inbox - an owner had replied once, which made their number a "conversation" - and that thread
 # carries every approval code ("872149 is your Hotel Bhimas approval code"), fraud alert and
 # report the hotel sends the owner. Reception read the codes there and approved its own
-# discounts. Only an admin login may see the owners' threads or owner-only messages.
+# discounts. The inbox is the GUEST inbox, so owner threads and owner-only messages are left out
+# for EVERY login - an admin signed in at the shared desk PC must not put the codes on screen
+# either (the desk sends no marker the server could tell apart from the web). The owner already
+# has these on their phone; the admin web's WhatsApp delivery log (GET /whatsapp/messages,
+# admin-only) still lists every one of them.
 OWNER_ONLY_TEMPLATES = frozenset({
     "owner_otp", "owner_approval_request", "fraud_alert", "cash_variance", "daily_digest",
     "operational_summary", "daily_report_doc", "weekly_report_doc", "complaint_escalation",
 })
 
 
-def _is_admin(user) -> bool:
-    return (user or {}).get("role") == "admin"
+def _hidden_numbers(db, user=None) -> set:
+    """The owners' numbers - never shown in the inbox."""
+    return set(wa.owner_numbers(db))
 
 
-def _hidden_numbers(db, user) -> set:
-    """Owner numbers a non-admin login must never see (empty for admin)."""
-    return set() if _is_admin(user) else set(wa.owner_numbers(db))
+def _not_owner_only():
+    return func.coalesce(WhatsAppMessage.template, "").notin_(OWNER_ONLY_TEMPLATES)
 
 
-def _visible_query(db, user):
-    """WhatsAppMessage query with everything this login may not see filtered out."""
-    q = db.query(WhatsAppMessage)
-    if not _is_admin(user):
-        hidden = _hidden_numbers(db, user)
-        if hidden:
-            q = q.filter(WhatsAppMessage.to_number.notin_(hidden))
-        q = q.filter(func.coalesce(WhatsAppMessage.template, "").notin_(OWNER_ONLY_TEMPLATES))
+def _visible_query(db, user=None):
+    """WhatsAppMessage query with owner threads and owner-only messages filtered out."""
+    q = db.query(WhatsAppMessage).filter(_not_owner_only())
+    hidden = _hidden_numbers(db)
+    if hidden:
+        q = q.filter(WhatsAppMessage.to_number.notin_(hidden))
     return q
 
 
@@ -240,9 +242,7 @@ def list_conversations_ep(db: Session = Depends(get_db), user=Depends(require_re
         return {"data": []}
     _last_q = db.query(WhatsAppMessage.to_number, func.max(WhatsAppMessage.id)).filter(
         WhatsAppMessage.to_number.in_(nums))
-    if not _is_admin(user):   # v8z.4: the preview line is never an owner-only message
-        _last_q = _last_q.filter(
-            func.coalesce(WhatsAppMessage.template, "").notin_(OWNER_ONLY_TEMPLATES))
+    _last_q = _last_q.filter(_not_owner_only())   # v8z.4: the preview line is never owner-only
     last_ids = dict(_last_q.group_by(WhatsAppMessage.to_number).all())
     last_rows = {m.to_number: m for m in db.query(WhatsAppMessage)
                  .filter(WhatsAppMessage.id.in_(list(last_ids.values()))).all()}

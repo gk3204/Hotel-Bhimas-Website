@@ -44,9 +44,9 @@ def test_reception_guest_preview_is_not_owner_only(inbox):
     assert conv["last_body"] == "hi"
 
 
-def test_admin_still_sees_owner_threads(inbox):
-    phones = {c["phone"] for c in wa_router.list_conversations_ep(db=inbox, user=ADMIN)["data"]}
-    assert phones == {OWNER, GUEST}
+def test_admin_at_desk_also_sees_no_owner_threads(inbox):
+    phones = [c["phone"] for c in wa_router.list_conversations_ep(db=inbox, user=ADMIN)["data"]]
+    assert phones == [GUEST]
 
 
 def test_reception_cannot_open_read_or_reply_owner_thread(inbox):
@@ -62,11 +62,17 @@ def test_reception_guest_thread_drops_owner_only_templates(inbox):
     assert [m["body"] for m in msgs] == ["hi"]
 
 
-def test_admin_owner_thread_still_has_code(inbox):
-    msgs = wa_router.get_conversation_ep(OWNER, db=inbox, user=ADMIN)["messages"]
-    assert any("approval code" in (m["body"] or "") for m in msgs)
+def test_admin_cannot_open_owner_thread_in_inbox(inbox):
+    with pytest.raises(HTTPException) as e:
+        wa_router.get_conversation_ep(OWNER, db=inbox, user=ADMIN)
+    assert e.value.status_code == 404
+
+
+def test_admin_delivery_log_still_lists_owner_codes(inbox):
+    rows = wa_router.list_messages_ep(status=None, direction=None, limit=100, db=inbox, user=ADMIN)["data"]
+    assert any("approval code" in (m["body"] or "") for m in rows)
 
 
 def test_unread_count_ignores_owner_replies(inbox):
     assert wa_router.unread_count_ep(db=inbox, user=RECEPTION)["unread"] == 1
-    assert wa_router.unread_count_ep(db=inbox, user=ADMIN)["unread"] == 2
+    assert wa_router.unread_count_ep(db=inbox, user=ADMIN)["unread"] == 1
