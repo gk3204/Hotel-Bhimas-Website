@@ -76,3 +76,22 @@ def test_admin_delivery_log_still_lists_owner_codes(inbox):
 def test_unread_count_ignores_owner_replies(inbox):
     assert wa_router.unread_count_ep(db=inbox, user=RECEPTION)["unread"] == 1
     assert wa_router.unread_count_ep(db=inbox, user=ADMIN)["unread"] == 1
+
+
+def test_media_of_owner_thread_does_not_open(inbox):
+    from models import WhatsAppMessage as M
+    import json
+    row = M(direction="in", to_number=OWNER, template="inbound", body="[image]", status="received",
+            params=json.dumps({"media": {"kind": "image", "id": "m1", "mime": "image/jpeg"}}))
+    inbox.add(row)
+    inbox.commit()
+    with pytest.raises(HTTPException) as e:
+        wa_router.get_media_ep(row.id, download=False, db=inbox, user=ADMIN)
+    assert e.value.status_code == 404
+
+
+def test_cannot_send_media_to_owner_number(inbox):
+    import asyncio
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(wa_router.send_media_ep(OWNER, file=None, caption=None, db=inbox, user=RECEPTION))
+    assert e.value.status_code == 404

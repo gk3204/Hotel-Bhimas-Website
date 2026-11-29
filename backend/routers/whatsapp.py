@@ -364,7 +364,8 @@ def get_media_ep(message_id: int, download: bool = Query(False), db: Session = D
                  user=Depends(require_reception_or_admin)):
     """v8z.3: the photo / voice note / video / file of one message, fetched from WhatsApp (which
     keeps it about 30 days). Staff-sent media opens the same way."""
-    row = db.query(WhatsAppMessage).filter(WhatsAppMessage.id == message_id).first()
+    # v8z.4 rule carried over: nothing from an owner thread / owner-only message opens from the inbox
+    row = _visible_query(db, user).filter(WhatsAppMessage.id == message_id).first()
     md = wa.media_of(row)
     if not md:
         raise HTTPException(status_code=404, detail="This message has no attachment.")
@@ -404,6 +405,7 @@ async def send_media_ep(phone: str, file: UploadFile = File(...), caption: str =
     num = wa.normalize_number(phone)
     if not num:
         raise HTTPException(status_code=400, detail="Invalid phone number")
+    _refuse_owner_number(db, user, num)   # v8z.4 rule carried over
     ok, _ = wa.within_window(db, num)
     if not ok:
         raise HTTPException(
