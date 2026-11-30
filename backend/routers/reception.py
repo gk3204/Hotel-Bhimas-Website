@@ -1457,6 +1457,7 @@ def check_in(data: CheckinRequest, db: Session = Depends(get_db),
                                             detail=f"Room {room.room_number} is not a {item.room_type.name if item.room_type else 'matching'} room")
                 held = db.query(BookingItem).join(Booking).filter(
                     BookingItem.room_id == rid,
+                    BookingItem.checked_out_at.is_(None),   # v8z.8: this ROOM has not left
                     Booking.status == "checked_in",
                 ).first()
                 if held:
@@ -3122,6 +3123,7 @@ def shift_room(data: RoomShiftRequest, db: Session = Depends(get_db),
                                 detail=f"Room {new_room.room_number} is not vacant (status: {new_room.status})")
         held = db.query(BookingItem).join(Booking).filter(
             BookingItem.room_id == new_room.room_id,
+            BookingItem.checked_out_at.is_(None),   # v8z.8: this ROOM has not left
             Booking.status == "checked_in",
         ).first()
         if held:
@@ -4116,6 +4118,7 @@ def _free_rooms_of_type(db, room_type_id: int, exclude_room_ids=()) -> list:
             continue
         held = (db.query(BookingItem).join(Booking)
                   .filter(BookingItem.room_id == r.room_id,
+                          BookingItem.checked_out_at.is_(None),   # v8z.8: this ROOM has not left
                           Booking.status == "checked_in").first())
         if not held:
             out.append(r)

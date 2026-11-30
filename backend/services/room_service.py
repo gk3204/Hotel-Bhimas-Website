@@ -301,7 +301,8 @@ def in_house_rooms(db: Session) -> list:
          .join(BookingItem, BookingItem.booking_id == Booking.booking_id)
          .join(Room, Room.room_id == BookingItem.room_id)
          .outerjoin(Guest, Guest.guest_id == Booking.guest_id)
-         .filter(Booking.status == "checked_in", BookingItem.room_id.isnot(None))
+         .filter(Booking.status == "checked_in", BookingItem.room_id.isnot(None),
+                 BookingItem.checked_out_at.is_(None))   # v8z.8: a room that left is not in house
          .order_by(*ordering.room_number_key(Room.room_number)))
     for booking, _item, room, guest in q.all():
         # One row per in-house ROOM, so the bill named is that room's own when there is one.

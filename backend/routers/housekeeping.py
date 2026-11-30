@@ -740,6 +740,7 @@ def minibar_restock(data: MinibarRestockRequest, db: Session = Depends(get_db),
     """Post a minibar consumption charge to the in-house guest's open folio."""
     item = db.query(BookingItem).join(Booking, BookingItem.booking_id == Booking.booking_id).filter(
         BookingItem.room_id == data.room_id,
+        BookingItem.checked_out_at.is_(None),   # v8z.8: this ROOM has not left
         Booking.status == "checked_in",
     ).order_by(Booking.checked_in_at.desc()).first()
     if not item:

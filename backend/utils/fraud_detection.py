@@ -166,6 +166,7 @@ def _detect_cleaning_too_long(db, new_alerts, keys):
         in_house = db.query(BookingItem).join(
             Booking, Booking.booking_id == BookingItem.booking_id).filter(
             BookingItem.room_id == r.room_id,
+            BookingItem.checked_out_at.is_(None),   # v8z.8: this ROOM has not left
             Booking.status == "checked_in").first()
         if in_house:
             continue
