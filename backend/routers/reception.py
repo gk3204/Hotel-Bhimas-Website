@@ -2342,8 +2342,22 @@ def check_out(data: CheckoutRequest, db: Session = Depends(get_db),
             from routers.folio import _folio_detail
             _detail = _folio_detail(db, folio)
             _leaving_ids = {i.room_id for i in leaving}
-            balance = round(sum(r["balance"] for r in _detail.get("room_subtotals", [])
-                                if r["room_id"] in _leaving_ids), 2)
+            _subs = _detail.get("room_subtotals", [])
+            balance = round(sum(r["balance"] for r in _subs if r["room_id"] in _leaving_ids), 2)
+            # v8z.6 (owner, prod #1507 rooms 30+31): a website / desk advance for the whole stay sits
+            # on the bill with no room, so a room leaving early "owed" its full night although the
+            # bill was paid - and the desk, seeing a zero bill, offered no override. The stay's own
+            # unused credit now covers the leaving room's share. It is never paid out here: a share
+            # it more than covers is simply clear, and the rest stays on the bill for the last room.
+            # Rooms that already left on this stay drew on the same credit: what they still show
+            # as owed was covered by it, so only what is left over is available now.
+            if balance > 0:
+                _stay_credit = sum(r["balance"] for r in _subs if r["room_id"] is None and r["balance"] < 0)
+                _gone_ids = {i.room_id for i in booking.booking_items
+                             if i.room_id and i.checked_out_at is not None and i.room_id not in _leaving_ids}
+                _used = sum(r["balance"] for r in _subs if r["room_id"] in _gone_ids and r["balance"] > 0)
+                _available = min(0.0, _stay_credit + _used)
+                balance = max(0.0, round(balance + _available, 2))
         else:
             balance = round(sum(float(f.balance or 0) for f in _folios), 2)
         override_used = False
