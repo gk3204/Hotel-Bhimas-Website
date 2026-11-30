@@ -2602,10 +2602,16 @@ def check_out(data: CheckoutRequest, db: Session = Depends(get_db),
         # Final GST invoice at checkout (ALT-3): idempotent, best-effort — a stray failure
         # here must never block a checkout (the desk can still invoice from the folio).
         invoice_no = None
-        if folio is not None:
+        # v8z.7 (owner, prod #1507): only a bill that CLOSED at this checkout is invoiced. One room
+        # leaving a shared (group) bill closes nothing - invoicing it then froze the bill the other
+        # room was still living on (no food, no extension; the overstay sweep would post past the
+        # invoice). A per-room stay invoices the leaving room's own bill, not the primary one.
+        _inv_folio = (folio if folio is not None and folio in _settled_folios
+                      else (_settled_folios[0] if _settled_folios else None))
+        if _inv_folio is not None:
             try:
                 from routers.folio import ensure_invoice
-                inv, _created = ensure_invoice(db, folio, user)
+                inv, _created = ensure_invoice(db, _inv_folio, user)
                 invoice_no = inv.invoice_no if inv else None
             except Exception as e:
                 logger.error(f"auto-invoice at checkout failed for booking {booking.booking_id}: {e}")
@@ -2618,11 +2624,11 @@ def check_out(data: CheckoutRequest, db: Session = Depends(get_db),
                 from routers.folio import _invoice_payload, _get_invoice
                 from utils.pdf_generator import generate_folio_invoice_pdf
                 from services import notify as notify_service
-                _inv = _get_invoice(db, folio.id)
+                _inv = _get_invoice(db, _inv_folio.id)
                 _guest = booking.guest
                 _inv_pdf = None
                 try:
-                    _inv_pdf = generate_folio_invoice_pdf(_invoice_payload(db, folio, _inv))
+                    _inv_pdf = generate_folio_invoice_pdf(_invoice_payload(db, _inv_folio, _inv))
                 except Exception as e:
                     logger.warning(f"invoice PDF for WhatsApp failed (sending text instead): {e}")
                 notify_service.notify_guest_document(
