@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { NavLink, useNavigate, useLocation } from "react-router-dom";
 import { jwtDecode } from "jwt-decode";
 import { FaSearch, FaSignOutAlt, FaBars, FaTimes, FaChevronDown } from "react-icons/fa";
 import logo from "../../assets/logo-gold.svg";
 import { navGroupsForRole } from "./adminNav";
+import { getAccountantAccess } from "../../api/settings";
 import NotificationsBell from "./NotificationsBell";
 
 // Grouped, searchable admin sidebar. Fixed left column on md+, slide-in drawer on mobile.
@@ -19,7 +20,15 @@ export default function AdminSidebar() {
   const role = useMemo(() => {
     try { return jwtDecode(localStorage.getItem("adminToken")).role; } catch { return null; }
   }, []);
-  const groups = useMemo(() => navGroupsForRole(role), [role]);
+  // v8z.9: what the admin opened to the accountant (the Go-MMT payments file upload)
+  const [flags, setFlags] = useState({});
+  useEffect(() => {
+    if (role !== "accountant") return;
+    getAccountantAccess()
+      .then((d) => setFlags({ gommt_payment_upload: !!d.gommt_payment_upload }))
+      .catch(() => { /* hidden */ });
+  }, [role]);
+  const groups = useMemo(() => navGroupsForRole(role, flags), [role, flags]);
   const visibleItems = useMemo(
     () => groups.flatMap((g) => g.items.map((it) => ({ ...it, group: g.label }))),
     [groups]

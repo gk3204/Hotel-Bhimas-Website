@@ -146,22 +146,30 @@ def set_arrival_rules(rules: dict = Body(..., embed=True),
 def get_accountant_access(db: Session = Depends(get_db)):
     """v8a: which reports the accountant may open (+ every report that can be offered)."""
     return {"reports": app_settings.get_accountant_reports(db),
-            "catalogue": [{"key": k, "label": l} for k, l in app_settings.ACCOUNTANT_REPORT_CATALOGUE]}
+            "catalogue": [{"key": k, "label": l} for k, l in app_settings.ACCOUNTANT_REPORT_CATALOGUE],
+            # v8z.9: may the accountant upload the Go-MMT extranet payment file
+            "gommt_payment_upload": app_settings.get_accountant_gommt_upload(db)}
 
 
 @router.put("/accountant-access")
-def set_accountant_access(reports: list = Body(..., embed=True), db: Session = Depends(get_db),
-                          user=Depends(require_admin)):
+def set_accountant_access(reports: list = Body(..., embed=True), gommt_payment_upload: bool = Body(None, embed=True),
+                          db: Session = Depends(get_db), user=Depends(require_admin)):
     import json
     keys = {k for k, _l in app_settings.ACCOUNTANT_REPORT_CATALOGUE}
     bad = [str(k) for k in reports if k not in keys]
     if bad:
         raise HTTPException(status_code=422, detail=f"Unknown report(s): {', '.join(bad[:5])}")
-    before = app_settings.get_accountant_reports(db)
+    before = {"reports": app_settings.get_accountant_reports(db),
+              "gommt_payment_upload": app_settings.get_accountant_gommt_upload(db)}
     clean = [k for k, _l in app_settings.ACCOUNTANT_REPORT_CATALOGUE if k in set(reports)]
     app_settings.set_setting(db, app_settings.ACCOUNTANT_REPORTS_KEY, json.dumps(clean), user=user, commit=True)
+    after = {"reports": clean, "gommt_payment_upload": before["gommt_payment_upload"]}
+    if gommt_payment_upload is not None:
+        app_settings.set_setting(db, app_settings.ACCOUNTANT_GOMMT_UPLOAD_KEY, "1" if gommt_payment_upload else "0",
+                                 user=user, commit=True)
+        after["gommt_payment_upload"] = bool(gommt_payment_upload)
     write_audit(db, user, "settings.accountant_access_update", "app_settings", None,
-                before={"reports": before}, after={"reports": clean}, client="web", commit=True)
+                before=before, after=after, client="web", commit=True)
     return get_accountant_access(db)
 
 

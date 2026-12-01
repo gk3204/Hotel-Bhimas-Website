@@ -24,9 +24,10 @@ from sqlalchemy.orm import Session
 from database import SessionLocal
 from models import Booking, OtaSettlement, OtaSettlementLine, OtaDraftBooking, RoomType
 from schemas import OtaChannelUpdate, OtaSettlementCreate, OtaDraftConfirm, DeskBookingCreate, BookingItemCreate
-from utils.auth_utils import require_admin, require_admin_or_accountant, require_reception_or_admin
+from utils.auth_utils import (require_admin, require_admin_or_accountant, require_reception_or_admin,
+                              require_gommt_file_upload)
 from utils.audit import write_audit, _resolve_user_id
-from services import ota_service, ota_payments, ota_statements, ota_reports
+from services import ota_service, ota_payments, ota_statements, ota_reports, ota_payment_file
 
 logger = logging.getLogger(__name__)
 
@@ -269,6 +270,10 @@ class OtaPaymentLink(BaseModel):
     booking_id: int
 
 
+class OtaPaymentBookings(BaseModel):
+    booking_ids: List[int] = Field(default_factory=list, max_length=200)   # v8z.9; empty = none chosen yet
+
+
 def _payment_or_404(db, payment_id):
     s = db.query(OtaSettlement).filter(OtaSettlement.id == payment_id).first()
     if s is None:
@@ -390,6 +395,74 @@ def payment_candidates(q: str = Query(None, description="OTA id, guest name or b
         rows.append({**st, "guest_name": b.guest_name, "booking_source": b.booking_source, "status": b.status,
                      "check_in": str(b.check_in), "check_out": str(b.check_out)})
     return {"rows": rows[:100]}
+
+
+# --- v8z.9 (owner, 1 Dec): the Go-MMT extranet payments file (services/ota_payment_file.py) ---
+# Upload: the admin, and the accountant while Settings -> Accountant access allows it. Choosing a
+# transfer's bookings stays with the admin.
+@router.post("/payments/upload-file")
+async def upload_payment_file(file: UploadFile = File(...), db: Session = Depends(get_db),
+                              user=Depends(require_gommt_file_upload)):
+    """The .csv / .xlsx from the Go-MMT extranet's Payments page: every transfer not recorded yet is
+    stored; its bookings are linked when the check-in window fits the file's count and amount exactly."""
+    raw = await file.read()
+    try:
+        res = ota_payment_file.ingest_file(db, raw, file.filename or "", user_id=_resolve_user_id(db, user))
+    except ota_payment_file.FileError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    write_audit(db, user, "ota.payment_file_uploaded", "ota_settlement", None,
+                after={k: res.get(k) for k in ("file", "hotel_code", "rows", "stored", "already_recorded",
+                                               "linked_automatically", "need_bookings")}, client="web")
+    db.commit()
+    return res
+
+
+@router.get("/payments/file-uploads")
+def payment_file_status(db: Session = Depends(get_db), user=Depends(require_gommt_file_upload)):
+    """The upload page's list: the latest Go-MMT transfers on record, however they came in."""
+    pays = (db.query(OtaSettlement)
+            .filter(OtaSettlement.utr.isnot(None), OtaSettlement.channel_code.in_(ota_payments.GO_MMT_CHANNELS))
+            .order_by(OtaSettlement.payment_date.desc(), OtaSettlement.id.desc()).limit(40).all())
+    counts = {}
+    if pays:
+        for sid, in (db.query(OtaSettlementLine.settlement_id)
+                     .filter(OtaSettlementLine.settlement_id.in_([s.id for s in pays])).all()):
+            counts[sid] = counts.get(sid, 0) + 1
+    rows = [{"id": s.id, "payment_date": str(s.payment_date) if s.payment_date else None, "utr": s.utr,
+             "amount": float(s.amount or 0), "source": s.source, "state": s.state,
+             "bookings_settled": ota_payment_file.meta_of(s).get("bookings_settled"),
+             "bookings_linked": counts.get(s.id, 0),
+             "needs_bookings": ota_payment_file.FLAG in (s.flags or "")} for s in pays]
+    return {"last_payment_date": rows[0]["payment_date"] if rows else None, "rows": rows}
+
+
+@router.get("/payments/{payment_id}/choose")
+def payment_choose_bookings(payment_id: int, db: Session = Depends(get_db), user=Depends(require_admin)):
+    """"Choose bookings" for a payments-file transfer: the check-in window pre-ticked + the stays around it."""
+    s = _payment_or_404(db, payment_id)
+    if s.source != ota_payment_file.SOURCE:
+        raise HTTPException(status_code=400, detail="Only a payment read from the Go-MMT payments file")
+    return ota_payment_file.suggestions(db, s)
+
+
+@router.put("/payments/{payment_id}/bookings")
+def payment_set_bookings(payment_id: int, data: OtaPaymentBookings, db: Session = Depends(get_db),
+                         user=Depends(require_admin)):
+    s = _payment_or_404(db, payment_id)
+    before = _payment_out(db, s)
+    try:
+        ota_payment_file.set_bookings(db, s, data.booking_ids, user_id=_resolve_user_id(db, user))
+    except ota_payments.PaymentError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    out = _payment_out(db, s)
+    write_audit(db, user, "ota.payment_bookings_chosen", "ota_settlement", s.id,
+                before={"bookings": [x["booking_id"] for x in before.get("lines", [])]},
+                after={"bookings": [x["booking_id"] for x in out.get("lines", [])], "flags": out["flags"]},
+                client="web")
+    db.commit()
+    return out
 
 
 @router.get("/payments/{payment_id}")

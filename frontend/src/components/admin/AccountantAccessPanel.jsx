@@ -11,6 +11,8 @@ export default function AccountantAccessPanel({ showToast }) {
   const [catalogue, setCatalogue] = useState([]);
   const [picked, setPicked] = useState(new Set());
   const [saved, setSaved] = useState("[]");
+  const [gommt, setGommt] = useState(false);            // v8z.9: may upload the Go-MMT payments file
+  const [gommtSaved, setGommtSaved] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -19,6 +21,7 @@ export default function AccountantAccessPanel({ showToast }) {
         setCatalogue(d.catalogue || []);
         setPicked(new Set(d.reports || []));
         setSaved(JSON.stringify([...(d.reports || [])].sort()));
+        setGommt(!!d.gommt_payment_upload); setGommtSaved(!!d.gommt_payment_upload);
       })
       .catch((e) => showToast?.(e.message || "Could not load accountant access", "error"));
   }, [showToast]);
@@ -28,14 +31,15 @@ export default function AccountantAccessPanel({ showToast }) {
     if (n.has(k)) n.delete(k); else n.add(k);
     return n;
   });
-  const dirty = JSON.stringify([...picked].sort()) !== saved;
+  const dirty = JSON.stringify([...picked].sort()) !== saved || gommt !== gommtSaved;
 
   const save = async () => {
     setBusy(true);
     try {
-      const d = await setAccountantAccess([...picked]);
+      const d = await setAccountantAccess([...picked], gommt);
       setPicked(new Set(d.reports || []));
       setSaved(JSON.stringify([...(d.reports || [])].sort()));
+      setGommt(!!d.gommt_payment_upload); setGommtSaved(!!d.gommt_payment_upload);
       showToast?.("Accountant access saved.", "success");
     } catch (e) {
       showToast?.(e.message || "Save failed.", "error");
@@ -62,6 +66,13 @@ export default function AccountantAccessPanel({ showToast }) {
           </label>
         ))}
       </div>
+      <h3 className="text-sm font-semibold text-slate-300 mb-2">Uploads</h3>
+      <label className="flex items-start gap-2 text-sm text-slate-200 cursor-pointer mb-5">
+        <input type="checkbox" className="mt-1" checked={gommt} onChange={(e) => setGommt(e.target.checked)} />
+        <span>Allow the accountant to upload the <b>Go-MMT payments file</b> (from the Go-MMT extranet).
+          <span className="block text-xs text-slate-400">Untick and the "Go-MMT Payment File" page disappears for them
+            and the server refuses their upload. Choosing which bookings a transfer paid stays with the admin.</span></span>
+      </label>
       <PrimaryButton onClick={save} disabled={busy || !dirty}><FaSave size={12} /> {busy ? "Saving…" : "Save"}</PrimaryButton>
     </Card>
   );

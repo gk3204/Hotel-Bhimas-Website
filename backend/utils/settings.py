@@ -359,6 +359,15 @@ ACCOUNTANT_REPORTS_DEFAULT = ["cashier-summary", "checkout-summary", "sales/dail
                               "documents-zip"]
 
 
+# v8z.9 (owner, 1 Dec): may the ACCOUNTANT upload the Go-MMT extranet payment file? Off unless the
+# admin ticks it in Settings -> Accountant access. The admin can always upload.
+ACCOUNTANT_GOMMT_UPLOAD_KEY = "accountant_gommt_payment_upload"
+
+
+def get_accountant_gommt_upload(db) -> bool:
+    return _as_bool(get_setting(db, ACCOUNTANT_GOMMT_UPLOAD_KEY, "0"))
+
+
 def get_accountant_reports(db) -> list:
     raw = get_setting(db, ACCOUNTANT_REPORTS_KEY, None)
     if raw in (None, ""):

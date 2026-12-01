@@ -427,6 +427,9 @@ def rematch_open_lines(db, cfg=None) -> int:
         if match_line(db, line, cfg, start) not in ("unknown_booking", "before_tracking"):
             n += 1
     db.flush()
+    # v8z.9: a Go-MMT payments-file transfer still waiting for its bookings may fit now
+    from services import ota_payment_file
+    ota_payment_file.allocate_open(db)
     return n
 
 
@@ -528,7 +531,10 @@ def ingest_payment_email(db, raw: bytes, commit=False) -> dict:
         existing = db.query(OtaSettlement).filter(OtaSettlement.message_id == p["message_id"]).first()
     if existing is None:
         existing = db.query(OtaSettlement).filter(OtaSettlement.utr == p["utr"]).first()
-    if existing is not None:
+    # v8z.9: a transfer first read from the extranet payments file (count + amount only) gets the mail's
+    # real booking list; its state and any receipt the admin already confirmed stay as they are
+    upgrade = existing is not None and existing.source == "file" and not yatra
+    if existing is not None and not upgrade:
         return {**base, "stored": False, "reason": "already recorded", "settlement_id": existing.id}
 
     lines_total = round(sum(x["amount_paid"] for x in p["lines"]), 2)
@@ -538,19 +544,27 @@ def ingest_payment_email(db, raw: bytes, commit=False) -> dict:
     if cfg["bank_account"] and p.get("bank_account") and not _same_account(p["bank_account"], cfg["bank_account"]):
         flags.append("bank_account_mismatch")
     ins = [x["check_in"] for x in p["lines"] if x.get("check_in")]
-    s = OtaSettlement(
+    fields = dict(
         # Go-MMT: one transfer covers MakeMyTrip and Goibibo, each line carries its own brand/channel
         channel_code="yatra" if yatra else "makemytrip",
         amount=p["total"], lines_total=lines_total, reference=p.get("reference") or p["utr"], utr=p["utr"],
         payment_date=p.get("txn_date") or p.get("subject_date"),
         period_start=min(ins) if ins else None, period_end=max(ins) if ins else None,
         ota_account_code=code, bank_name=p.get("bank_name"), bank_account=p.get("bank_account"),
-        source="mail", message_id=p.get("message_id"), state="done", flags=",".join(flags) or None,
+        source="mail", message_id=p.get("message_id"), flags=",".join(flags) or None,
         raw_source=(p.get("subject") or "") + "\n" + _summary(p),
         notes=(f"Yatra payment advice (YES Bank), {len(p['lines'])} booking(s)" if yatra
                else f"Go-MMT payment mail, {len(p['lines'])} booking(s)"),
     )
-    db.add(s)
+    if upgrade:
+        s = existing
+        db.query(OtaSettlementLine).filter(OtaSettlementLine.settlement_id == s.id).delete(synchronize_session=False)
+        fields["notes"] += " (first read from the extranet payments file)"
+        for k, v in fields.items():
+            setattr(s, k, v)
+    else:
+        s = OtaSettlement(state="done", **fields)
+        db.add(s)
     db.flush()
     start = tracking_start(db, cfg)
     counts = {}
@@ -568,7 +582,7 @@ def ingest_payment_email(db, raw: bytes, commit=False) -> dict:
     if commit:
         db.commit()
     return {**base, "stored": True, "settlement_id": s.id, "lines": len(p["lines"]),
-            "match": counts, "flags": flags}
+            "match": counts, "flags": flags, **({"replaced_file_payment": True} if upgrade else {})}
 
 
 def _summary(p) -> str:
@@ -820,6 +834,11 @@ def serialize_payment(s: OtaSettlement, lines=None) -> dict:
         "notes": s.notes,
         "created_at": s.created_at.isoformat() if s.created_at else None,
     }
+    if s.source == "file":      # v8z.9: the extranet payments file says how many, not which
+        from services.ota_payment_file import meta_of
+        meta = meta_of(s)
+        out["bookings_settled"] = meta.get("bookings_settled")
+        out["bookings_linked_by"] = meta.get("bookings_linked_by")     # check_in_dates | admin | None
     if lines is not None:
         out["lines"] = [serialize_line(x) for x in lines]
         out["bookings"] = len(lines)

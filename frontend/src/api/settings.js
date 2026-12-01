@@ -86,11 +86,12 @@ export const updateOtaConfig = (patch) =>
 export const getAccountantAccess = () =>
   fetch(`${BASE_URL}/settings/accountant-access`, { headers: authHeaders() }).then(handle);
 
-export const setAccountantAccess = (reports) =>
+// v8z.9: + may the accountant upload the Go-MMT payments file (undefined = leave as it is)
+export const setAccountantAccess = (reports, gommtPaymentUpload) =>
   fetch(`${BASE_URL}/settings/accountant-access`, {
     method: "PUT",
     headers: authHeaders(),
-    body: JSON.stringify({ reports }),
+    body: JSON.stringify({ reports, gommt_payment_upload: gommtPaymentUpload }),
   }).then(handle);
 
 // v7q: buildings and floors (number + optional name) for Rooms and the desk housekeeping grid.

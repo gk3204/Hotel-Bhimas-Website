@@ -168,6 +168,24 @@ export async function downloadStatementFile(id, part, name) {
   URL.revokeObjectURL(url);
 }
 
+// --- v8z.9: the Go-MMT extranet payments file (admin; the accountant when allowed) ---
+export async function uploadGommtPaymentFile(file) {
+  const token = localStorage.getItem("adminToken");
+  const body = new FormData();
+  body.append("file", file);
+  return handle(await fetch(`${BASE_URL}/ota/payments/upload-file`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body,
+  }));
+}
+export const getPaymentFileStatus = () => get("/ota/payments/file-uploads");
+export const getPaymentChoose = (id) => get(`/ota/payments/${id}/choose`);
+export const setPaymentBookings = async (id, bookingIds) =>
+  handle(await fetch(`${BASE_URL}/ota/payments/${id}/bookings`, {
+    method: "PUT", headers: authHeaders(), body: JSON.stringify({ booking_ids: bookingIds }),
+  }));
+
 /** A Go-MMT payment or statement mail saved as .eml (Gmail: ⋮ → Download message). */
 export async function uploadOtaMail(file) {
   const token = localStorage.getItem("adminToken");

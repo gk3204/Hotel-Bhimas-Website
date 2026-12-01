@@ -14,8 +14,9 @@ import {
   getPaymentCandidates, receivePayment, undoPaymentReceipt, addPayment, linkPaymentLine,
   ignorePaymentLine, importPayments, getBookingPaymentState,
   getStatementMonths, getStatementMonth, downloadStatementFile, uploadOtaMail,
-  getBookingChain, getPaymentSettings, putPaymentSettings,
+  getBookingChain, getPaymentSettings, putPaymentSettings, getPaymentChoose, setPaymentBookings,
 } from "../../api/ota";
+import GommtPaymentFileUpload from "../../components/admin/GommtPaymentFileUpload";
 import { exportCsv } from "../../utils/exportCsv";
 
 const BRAND = { makemytrip: "MakeMyTrip", goibibo: "Goibibo", yatra: "Yatra" };
@@ -26,6 +27,7 @@ const FLAG_LABEL = {
   no_voucher_amount: "No voucher amount", paid_in_parts: "Paid in parts",
   totals_mismatch: "Totals don't add up", bank_account_mismatch: "Wrong bank account",
   several_bookings: "Several bookings in one advice",
+  bookings_not_listed: "Bookings not chosen yet",
 };
 const LINE_LABEL = {
   matched: ["Matched", "ok"], amount_diff: ["Amount differs", "warn"], unknown_booking: ["Booking not found", "danger"],
@@ -134,6 +136,7 @@ const OtaPayments = () => {
   const [adding, setAdding] = useState(false);
   const [importing, setImporting] = useState(false);
   const [settings, setSettings] = useState(false);
+  const [fileUpload, setFileUpload] = useState(false);   // v8z.9
   const [channel, setChannel] = useState("all");
   const [summary] = useLoad(() => getPaymentSummary(chanParam(channel)), [version, channel]);
   const s = summary.data;
@@ -174,6 +177,7 @@ const OtaPayments = () => {
         </div>
         <GhostButton onClick={() => setSettings(true)}>Settings</GhostButton>
         <GhostButton onClick={runImport} disabled={importing}>{importing ? "Reading mail…" : "Import history"}</GhostButton>
+        <GhostButton onClick={() => setFileUpload(true)}>Upload Go-MMT payments file</GhostButton>
         <PrimaryButton onClick={() => setAdding(true)}>+ Add payment</PrimaryButton>
       </div>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
@@ -191,6 +195,11 @@ const OtaPayments = () => {
       {tab === "tax" && <TaxTab key={channel} version={version} refresh={refresh} showToast={showToast} channel={channel} />}
       {settings && <SettingsModal onClose={() => setSettings(false)} onSaved={() => { setSettings(false); refresh(); showToast("Settings saved"); }} />}
 
+      {fileUpload && (
+        <Modal title="Upload the Go-MMT payments file" onClose={() => setFileUpload(false)} wide>
+          <GommtPaymentFileUpload showList={false} onUploaded={() => refresh()} />
+        </Modal>
+      )}
       {adding && <AddPaymentModal onClose={() => setAdding(false)} onSaved={() => { setAdding(false); refresh(); showToast("Payment added"); }} />}
     </PageShell>
   );
@@ -204,6 +213,7 @@ function PaymentsTab({ version, refresh, showToast, channel }) {
   const [open, setOpen] = useState(null);         // payment id expanded
   const [receiving, setReceiving] = useState(null);
   const [undoing, setUndoing] = useState(null);
+  const [choosing, setChoosing] = useState(null);   // v8z.9: a payments-file transfer
   const rows = list.data?.rows || [];
 
   return (
@@ -214,18 +224,19 @@ function PaymentsTab({ version, refresh, showToast, channel }) {
         <input type="date" className={inputCls} value={to} onChange={(e) => setTo(e.target.value)} aria-label="To" />
       </FilterRow>
       {list.loading ? <Spinner className="p-10" /> : list.error ? <ErrorBox error={list.error} onRetry={reload} /> : !rows.length ? (
-        <Empty text="No Go-MMT payments in these dates. Use Import history to read past payment mails." />
+        <Empty text="No Go-MMT payments in these dates. Use Import history to read past payment mails, or Upload Go-MMT payments file." />
       ) : (
         <Table head={<><Th>Paid on</Th><Th>UTR</Th><Th right>Amount</Th><Th>Bookings</Th><Th>State</Th><Th></Th></>}>
           {rows.map((p) => (
             <React.Fragment key={p.id}>
               <tr className="hover:bg-slate-800/40">
-                <Td>{p.payment_date}<div className="text-xs text-slate-500">{p.source === "manual" ? "added by hand" : "from mail"}</div>
+                <Td>{p.payment_date}<div className="text-xs text-slate-500">{p.source === "manual" ? "added by hand" : p.source === "file" ? "from extranet file" : "from mail"}</div>
                   <div className="flex flex-wrap gap-1 mt-1">{(p.channels || []).map((c) => <Chip key={c}>{BRAND[c] || c}</Chip>)}</div></Td>
                 <Td className="font-mono text-xs">{p.utr}</Td>
                 <Td right>{money(p.amount)}<ExpectedLine p={p} /></Td>
                 <Td>
-                  {p.bookings}
+                  {p.bookings}{p.source === "file" && p.bookings_settled != null ? ` of ${p.bookings_settled}` : ""}
+                  {p.source === "file" && p.bookings_linked_by === "check_in_dates" && <div className="text-xs text-slate-500">matched by check-in dates</div>}
                   {p.unmatched > 0 && <span className="ml-2"><Chip tone="danger">{p.unmatched} not found</Chip></span>}
                   {p.differences > 0 && <span className="ml-2"><Chip tone="warn">{p.differences} differ</Chip></span>}
                   <Flags flags={p.flags} />
@@ -237,6 +248,10 @@ function PaymentsTab({ version, refresh, showToast, channel }) {
                 <Td right>
                   <div className="flex gap-2 justify-end">
                     <GhostButton onClick={() => setOpen(open === p.id ? null : p.id)}>{open === p.id ? "Hide" : "Bookings"}</GhostButton>
+                    {p.source === "file" && (
+                      (p.flags || []).includes("bookings_not_listed")
+                        ? <PrimaryButton onClick={() => setChoosing(p)}>Choose bookings</PrimaryButton>
+                        : <GhostButton onClick={() => setChoosing(p)}>Change bookings</GhostButton>)}
                     {p.state === "done"
                       ? <PrimaryButton onClick={() => setReceiving(p)}>Confirm received</PrimaryButton>
                       : <DangerButton onClick={() => setUndoing(p)}>Undo</DangerButton>}
@@ -253,6 +268,10 @@ function PaymentsTab({ version, refresh, showToast, channel }) {
       {receiving && (
         <ReceiveModal p={receiving} onClose={() => setReceiving(null)}
           onDone={() => { setReceiving(null); refresh(); showToast(`UTR ${receiving.utr} marked received`); }} />
+      )}
+      {choosing && (
+        <ChooseBookingsModal p={choosing} onClose={() => setChoosing(null)}
+          onDone={() => { setChoosing(null); refresh(); showToast(`Bookings saved for ${choosing.utr}`); }} />
       )}
       {undoing && (
         <UndoModal p={undoing} onClose={() => setUndoing(null)}
@@ -851,6 +870,70 @@ function LinkModal({ line, onClose, onDone }) {
         ))}
       </CandidateSearch>
       {err && <div className="text-red-300 mt-3">{err}</div>}
+    </Modal>
+  );
+}
+
+// v8z.9: which bookings a payments-file transfer paid. The file gives only the count and the amount;
+// the stays that checked in since Go-MMT's previous transfer come ticked.
+function ChooseBookingsModal({ p, onClose, onDone }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [ticked, setTicked] = useState(new Set());
+  useEffect(() => {
+    getPaymentChoose(p.id)
+      .then((d) => { setData(d); setTicked(new Set(d.ticked || [])); })
+      .catch((e) => setErr(e.message));
+  }, [p.id]);
+  const rows = data?.rows || [];
+  const chosen = rows.filter((r) => ticked.has(r.booking_id));
+  const sum = chosen.reduce((t, r) => t + Math.round(Number(r.expected || 0)), 0);
+  const countOk = data?.bookings_settled == null || chosen.length === data.bookings_settled;
+  const amountOk = data && Math.abs(sum - data.amount) <= 0.5 * chosen.length + 0.5;
+  const toggle = (id) => setTicked((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const save = async (ids) => {
+    setBusy(true); setErr("");
+    try { await setPaymentBookings(p.id, ids); onDone(); } catch (e) { setErr(e.message); }
+    setBusy(false);
+  };
+  return (
+    <Modal title={`Bookings paid in ${p.utr}`} onClose={onClose} wide>
+      {!data ? (err ? <div className="text-red-300">{err}</div> : <Spinner className="p-10" />) : (
+        <>
+          <p className="text-slate-300 text-sm mb-3">
+            Go-MMT paid <b>{money(data.amount)}</b> on <b>{data.payment_date}</b> for <b>{data.bookings_settled ?? "?"}</b> booking(s).
+            {data.window_from
+              ? <> It usually pays the stays that checked in from its previous transfer ({data.previous_utr}, {data.window_from}) to {data.window_to} - those are ticked. A booking or two often moves a day either way.</>
+              : <> There is no earlier Go-MMT transfer on record, so nothing is ticked - tick the stays it paid.</>}
+            {" "}Go-MMT's own booking list for this transfer is on the extranet (Payments → the reference).
+          </p>
+          <div className="max-h-[50vh] overflow-y-auto border border-slate-700 rounded-lg">
+            {rows.length === 0 && <div className="p-6 text-slate-400 text-sm">No unpaid Go-MMT stay around these dates.</div>}
+            {rows.map((r) => (
+              <label key={r.booking_id} className={`flex items-center gap-3 px-4 py-2 border-b border-slate-700/60 cursor-pointer hover:bg-slate-700/60 ${r.in_window ? "bg-slate-700/30" : ""}`}>
+                <input type="checkbox" checked={ticked.has(r.booking_id)} onChange={() => toggle(r.booking_id)} />
+                <span className="w-24 text-sm whitespace-nowrap">{r.check_in}</span>
+                <span className="flex-1 text-sm">#{r.booking_id} · {r.guest_name || "—"} · <span className="font-mono text-xs">{r.ota_booking_id}</span>
+                  {" "}<Chip>{BRAND[r.channel] || r.channel}</Chip>{r.status === "cancelled" && <span className="ml-1"><Chip tone="danger">cancelled</Chip></span>}</span>
+                <span className="text-sm whitespace-nowrap">{r.expected == null ? "no voucher amount" : money(r.expected)}</span>
+              </label>
+            ))}
+          </div>
+          <div className={`mt-3 text-sm ${countOk && amountOk ? "text-emerald-300" : "text-amber-300"}`}>
+            Ticked {chosen.length} booking(s) · {money(sum)} - the file says {data.bookings_settled ?? "?"} · {money(data.amount)}
+            {!(countOk && amountOk) && " (saving anyway is allowed; a different total is flagged)"}
+          </div>
+          {err && <div className="text-red-300 mt-3">{err}</div>}
+          <div className="flex justify-end gap-2 mt-5">
+            <GhostButton onClick={() => save([])} disabled={busy}>Clear</GhostButton>
+            <GhostButton onClick={onClose}>Cancel</GhostButton>
+            <PrimaryButton onClick={() => save(chosen.map((r) => r.booking_id))} disabled={busy || !chosen.length}>
+              {busy ? "Saving…" : "Save bookings"}
+            </PrimaryButton>
+          </div>
+        </>
+      )}
     </Modal>
   );
 }

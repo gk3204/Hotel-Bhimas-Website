@@ -8,6 +8,7 @@ import {
   FaShieldAlt, FaClipboardCheck, FaExclamationTriangle, FaHistory,
   FaBuilding, FaTruck, FaBoxes, FaTshirt,
   FaUserShield, FaUserCog, FaUserCheck, FaKey, FaCog, FaHourglassHalf, FaMoneyCheckAlt, FaFileInvoiceDollar,
+  FaFileUpload,
 } from "react-icons/fa";
 
 export const NAV_GROUPS = [
@@ -51,6 +52,9 @@ export const NAV_GROUPS = [
       { to: "/admin/ota-payments", label: "OTA Payments", icon: FaMoneyCheckAlt },
       // P2b: the accountant sees the accounting tabs only (the server enforces it too)
       { to: "/admin/ota-reports", label: "OTA Reports", icon: FaFileInvoiceDollar, roles: ["admin", "accountant"] },
+      // v8z.9: the accountant sees it only while the admin allows it (Settings -> Accountant access)
+      { to: "/admin/gommt-payment-file", label: "Go-MMT Payment File", icon: FaFileUpload, roles: ["admin", "accountant"],
+        flag: "gommt_payment_upload" },
       { to: "/admin/cash-shift", label: "Cash / Shift", icon: FaCashRegister },
       { to: "/admin/dues", label: "Dues (pay later)", icon: FaHourglassHalf, roles: ["admin", "accountant"] },
       { to: "/admin/reports", label: "Reports", icon: FaChartBar, roles: ["admin", "accountant"] },
@@ -104,10 +108,11 @@ export const HOUSEKEEPER_PATHS = NAV_ITEMS
   .map((it) => it.to);
 
 // Nav groups visible to a given role. Admin sees everything; other roles see only tagged items.
-export function navGroupsForRole(role) {
+// v8z.9: an item with a `flag` shows for a non-admin only while flags[flag] is true.
+export function navGroupsForRole(role, flags = {}) {
   if (role === "admin" || !role) return NAV_GROUPS;
   return NAV_GROUPS
-    .map((g) => ({ ...g, items: g.items.filter((it) => it.roles && it.roles.includes(role)) }))
+    .map((g) => ({ ...g, items: g.items.filter((it) => it.roles && it.roles.includes(role) && (!it.flag || flags[it.flag])) }))
     .filter((g) => g.items.length > 0);
 }
 

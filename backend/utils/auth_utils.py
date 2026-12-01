@@ -65,6 +65,27 @@ def require_report_access(request: Request, user=Depends(get_current_user)):
     raise HTTPException(status_code=403, detail="Admin access required")
 
 
+def require_gommt_file_upload(user=Depends(get_current_user)):
+    """v8z.9: uploading the Go-MMT extranet payment file - the admin always; the accountant only while
+    the admin allows it (Settings -> Accountant access). Everyone else: no."""
+    role = user.get("role")
+    if role == "admin":
+        return user
+    if role == "accountant":
+        from database import SessionLocal
+        from utils import settings as _s
+        db = SessionLocal()
+        try:
+            allowed = _s.get_accountant_gommt_upload(db)
+        finally:
+            db.close()
+        if allowed:
+            return user
+        raise HTTPException(status_code=403, detail="The admin has not allowed the accountant to upload Go-MMT "
+                                                    "payment files (Settings -> Accountant access)")
+    raise HTTPException(status_code=403, detail="Admin access required")
+
+
 def require_reception_or_admin(user=Depends(get_current_user)):
     if user.get("role") not in ["admin", "reception"]:
         raise HTTPException(status_code=403, detail="Access denied")
