@@ -313,7 +313,11 @@ def _bill_one(db: Session, booking_id: int, *, now, cfg) -> dict:
         booking.card_reencode_required = True
         superseded = _supersede_cards(db, booking)
 
-        _recompute(db, folio)
+        # v8z.10 (prod #1868, 29 Nov): EVERY bill on the stay. Each room's night lands on that room's own
+        # bill, and recomputing only the main one left rooms 52-55 showing Rs 0 owed - the checkout let
+        # all four go with Rs 1,795.50 each unpaid.
+        from routers.reception import recompute_stay
+        recompute_stay(db, booking)
         db.commit()
 
         # user=None: a system actor. write_audit / _resolve_user_id already handle it.

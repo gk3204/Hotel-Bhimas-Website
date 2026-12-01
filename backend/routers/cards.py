@@ -367,6 +367,7 @@ def cards_by_booking(booking_id: int, db: Session = Depends(get_db),
     rows = db.query(CardIssuance).filter(
         CardIssuance.booking_id == booking_id,
     ).order_by(CardIssuance.id).all()
+    in_hand = cards_with_guest(rows)
     room_numbers = {
         r.room_id: r.room_number
         for r in db.query(Room).filter(
@@ -384,4 +385,27 @@ def cards_by_booking(booking_id: int, db: Session = Depends(get_db),
         "valid_to": c.valid_to.isoformat() if c.valid_to else None,
         "issued_at": str(c.issued_at) if c.issued_at else None,
         "station_id": c.station_id,
+        # v8z.10: the guest still has this card - the checkout must ask for it to be wiped
+        "with_guest": c.id in in_hand,
     } for c in rows]}
+
+
+_REPLACEMENT_ISSUES = ("extend", "lost_reissue", "shift")
+
+
+def cards_with_guest(rows) -> set:
+    """v8z.10 (owner, 1 Dec - prod #1868 rooms 50 / 52 / 54): the ids of the guest cards still in the guest's
+    hand. A live card, of course - and also a card the PMS SUPERSEDED that nothing replaced: the overstay
+    sweep supersedes the stay's cards when it bills a night (their window is over), so when the guest then
+    checked out the desk saw "no live card" and asked for no wipe, and three cards left the building
+    unwiped. A card is replaced only by a later re-cut for the same room (extend / lost reissue / shift);
+    a card cut alongside it at check-in, or an extra card, is not a replacement."""
+    guest = [c for c in rows if (c.card_type or "guest") == "guest" and c.issue_type not in ("cleaning", "viewing")]
+    out = set()
+    for c in guest:
+        if c.status == "active":
+            out.add(c.id)
+        elif c.status == "superseded" and not any(
+                d.id > c.id and d.room_id == c.room_id and d.issue_type in _REPLACEMENT_ISSUES for d in guest):
+            out.add(c.id)
+    return out

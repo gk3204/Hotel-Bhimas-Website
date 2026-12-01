@@ -2335,6 +2335,11 @@ def check_out(data: CheckoutRequest, db: Session = Depends(get_db),
         # bill's balance - no apportioning, no subtotals, because the money was never pooled.
         # The subtotal arithmetic below is still what a GROUP-billed stay uses, where one bill
         # carries every room and the departing room's share has to be worked out.
+        # v8z.10 (prod #1868): the gate reads each bill's STORED balance, so make it current first - a
+        # night posted on a room's own bill by a path that recomputed only the main bill (the overstay
+        # sweep did) must not let that room leave owing nothing.
+        recompute_stay(db, booking)
+        db.flush()
         _leaving_folios = [f for f in _folios
                            if f.booking_item_id in {i.booking_item_id for i in leaving}]
         if folio_resolver.is_per_room(booking) and _leaving_folios:

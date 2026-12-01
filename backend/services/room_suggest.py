@@ -16,12 +16,16 @@ The rule, per room type:
   caller puts confirmed stays before unconfirmed drafts, then by expected arrival).
 * None of the booked type left: rooms whose ALTERNATE type is the booked type, labelled so
   (selling one still needs the owner's code at check-in).
+* v8z.10 (owner, 1 Dec): a room whose guest is still in is only suggested when that guest is due out
+  at least CLEANING_GAP_MINUTES before the new guest is expected (rooms run 24 hours, so "due out on
+  the day" is not enough), and the note says when they leave. Too tight: another room of the type (or
+  an alternate) that is free in time. None at all in time: the least-bad room, marked "rooms full".
 
 ⚠️ `checked_out_at` (booking and booking_item) is a naive-UTC instant; it is only compared with other
 UTC instants here and turned into a business date through `clock.business_date_of` for display.
 """
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 from sqlalchemy import func
 
@@ -31,6 +35,7 @@ from utils.availability import OUT_OF_SERVICE_STATUSES
 from utils.housekeeping import effective_hk_status
 
 _READY_HK = ("clean", "inspected", "vacant")
+CLEANING_GAP_MINUTES = 30       # owner, 1 Dec: at least 30 minutes to clean between two guests
 
 
 def _last_release(db) -> dict:
@@ -50,7 +55,10 @@ def _last_release(db) -> dict:
 
 
 def _in_house(db) -> dict:
-    """{room_id: departure date} for every room a checked-in guest is in right now."""
+    """{room_id: (departure date, due-out moment)} for every room a checked-in guest is in right now.
+    The moment is the stay's own checkout moment (24h from arrival / OTA noon / an hourly extension -
+    reception.booking_checkout_moment, the same one the card and the overstay sweep use)."""
+    from routers.reception import booking_checkout_moment
     out = {}
     rows = (db.query(BookingItem, Booking)
             .join(Booking, Booking.booking_id == BookingItem.booking_id)
@@ -60,8 +68,15 @@ def _in_house(db) -> dict:
                     Booking.status == "checked_in").all())
     for it, b in rows:
         dep = it.check_out or b.check_out
-        if dep is not None:
-            out[it.room_id] = max(dep, out.get(it.room_id, dep))
+        if dep is None:
+            continue
+        try:
+            due = booking_checkout_moment(b, item=it)
+        except Exception:                       # never let one odd stay hide the report
+            due = datetime.combine(dep, time(hour=12))
+        prev = out.get(it.room_id)
+        if prev is None or (dep, due) > prev:
+            out[it.room_id] = (dep, due)
     return out
 
 
@@ -77,10 +92,10 @@ def candidate_rooms(db, day) -> list:
     for room in db.query(Room).filter(Room.is_active.is_(True)).all():
         if (room.status or "") in OUT_OF_SERVICE_STATUSES:
             continue
-        due_out = None
+        due_out = due_at = None
         at = released.get(room.room_id)
         if room.room_id in in_house:
-            dep = in_house[room.room_id]
+            dep, due_at = in_house[room.room_id]
             if dep > day:
                 continue                      # occupied through the arrival night
             due_out = dep
@@ -100,6 +115,7 @@ def candidate_rooms(db, day) -> list:
             "alt_room_type_id": room.alt_room_type_id,
             "released_at": at,
             "due_out": due_out,
+            "due_at": due_at,                 # v8z.10: when the guest still in is due to leave
             "hk_status": hk_status or None,
             "reason": reason,
             "_key": (
@@ -114,30 +130,84 @@ def candidate_rooms(db, day) -> list:
     return out
 
 
+def _mins(td) -> str:
+    m = int(round(td.total_seconds() / 60))
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m} min"
+
+
+def _free_at(c, now):
+    """When the room can take the next guest: the guest still in leaves (or now, if they are already
+    past it and still in), plus the cleaning gap. None = empty already."""
+    if c.get("due_at") is None:
+        return None
+    left = max(c["due_at"], now) if now is not None else c["due_at"]
+    return left + timedelta(minutes=CLEANING_GAP_MINUTES)
+
+
+def _note(c, expected_at, now, day, fits):
+    """The words under the suggested room when a guest is still in it."""
+    due = c["due_at"]
+    when = f"{due:%H:%M}" if due.date() == day else f"{due:%d %b %H:%M}"
+    over = now is not None and due < now
+    leaves = f"guest was due out {when} - still in" if over else f"guest due out {when}"
+    if expected_at is None:
+        return leaves
+    left = max(due, now) if over else due
+    gap = expected_at - left
+    if fits:
+        return f"{leaves} ({_mins(gap)} before arrival)"
+    if gap.total_seconds() < 0:
+        return (f"ROOMS FULL - {leaves}, {_mins(-gap)} AFTER the arrival time "
+                f"({CLEANING_GAP_MINUTES} min needed to clean)")
+    return (f"ROOMS FULL - {leaves}, only {_mins(gap)} before arrival "
+            f"({CLEANING_GAP_MINUTES} min needed to clean)")
+
+
 def suggest_rooms(db, day, demands) -> dict:
     """Allocate one suggested room per demand.
 
-    `demands` is an ordered list of (key, room_type_id); earlier demands get the better rooms.
-    Returns {key: {room_id, room_number, reason, alt} | None}; None = nothing of that type (or its
-    alternates) is free that day, or the room type is unknown.
+    `demands` is an ordered list of (key, room_type_id) or (key, room_type_id, expected_at); earlier
+    demands get the better rooms. Returns {key: {room_id, room_number, reason, alt, tight, due_out_at}
+    | None}; None = nothing of that type (or its alternates) is free that day, or the room type is
+    unknown. v8z.10: with `expected_at`, a room whose guest is still in must be free (guest gone +
+    CLEANING_GAP_MINUTES) by then; when no room of the type or its alternates is, the first one is
+    returned with `tight` = True and a "ROOMS FULL" reason.
     """
     pool = candidate_rooms(db, day)
+    now = clock.now_local().replace(tzinfo=None) if day == clock.business_today() else None
     used, out = set(), {}
-    for key, rt_id in demands:
-        pick, alt = None, False
+    for demand in demands:
+        key, rt_id = demand[0], demand[1]
+        expected_at = demand[2] if len(demand) > 2 else None
+        if expected_at is not None and getattr(expected_at, "tzinfo", None) is not None:
+            expected_at = expected_at.replace(tzinfo=None)
+
+        def fits(c):
+            free = _free_at(c, now)
+            return free is None or expected_at is None or free <= expected_at
+
+        pick, alt, tight = None, False, False
         if rt_id:
-            pick = next((c for c in pool if c["room_type_id"] == rt_id
-                         and c["room"].room_id not in used), None)
+            mine = [c for c in pool if c["room_type_id"] == rt_id and c["room"].room_id not in used]
+            alts = [c for c in pool if c["alt_room_type_id"] == rt_id and c["room"].room_id not in used]
+            pick = next((c for c in mine if fits(c)), None)
             if pick is None:
-                pick = next((c for c in pool if c["alt_room_type_id"] == rt_id
-                             and c["room"].room_id not in used), None)
+                pick = next((c for c in alts if fits(c)), None)
                 alt = pick is not None
+            if pick is None and (mine or alts):
+                # nothing free in time: the room that frees up first, flagged
+                both = [(c, False) for c in mine] + [(c, True) for c in alts]
+                pick, alt = min(both, key=lambda x: (_free_at(x[0], now) or datetime.min, x[1]))
+                tight = True
         if pick is None:
             out[key] = None
             continue
         used.add(pick["room"].room_id)
+        reason = (_note(pick, expected_at, now, day, not tight) if pick.get("due_at") is not None
+                  else pick["reason"])
         out[key] = {"room_id": pick["room"].room_id,
                     "room_number": pick["room"].room_number,
-                    "reason": pick["reason"] + (" (alt type)" if alt else ""),
-                    "alt": alt}
+                    "reason": reason + (" (alt type)" if alt else ""),
+                    "alt": alt, "tight": tight,
+                    "due_out_at": pick["due_at"].isoformat() if pick.get("due_at") else None}
     return out

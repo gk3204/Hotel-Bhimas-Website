@@ -212,12 +212,17 @@ def build_arrival_report(db, day) -> dict:
     picks = {}
     if day >= today:
         want.sort(key=lambda r: (r["status"] == "unconfirmed", r["expected_at"] or "", r["row_key"]))
-        picks = suggest_rooms(db, day, [(r["row_key"], r["room_type_id"]) for r in want])
+        # v8z.10: with the expected arrival moment, so a room is only suggested when its current
+        # guest is out (and it is cleaned) in time
+        picks = suggest_rooms(db, day, [(r["row_key"], r["room_type_id"], _moment(r["expected_at"]))
+                                        for r in want])
     for r in rows:
         p = picks.get(r["row_key"])
         r["suggested_room"] = p["room_number"] if p else None
         r["suggested_room_id"] = p["room_id"] if p else None
         r["suggested_alt"] = bool(p and p["alt"])
+        r["suggested_tight"] = bool(p and p.get("tight"))                 # v8z.10: rooms full in time
+        r["suggested_due_out_at"] = p.get("due_out_at") if p else None    # v8z.10: guest in it leaves
         if r["status"] == "arrived":
             r["suggested_reason"] = None
         elif day < today:
@@ -225,12 +230,19 @@ def build_arrival_report(db, day) -> dict:
         elif not r["room_type_id"]:
             r["suggested_reason"] = "room type not identified"
         else:
-            r["suggested_reason"] = p["reason"] if p else "none free"
+            r["suggested_reason"] = p["reason"] if p else "none free - rooms full"
         r["status_label"] = STATUS_LABELS[r["status"]]
         r["unconfirmed_label"] = UNCONFIRMED_LABELS.get(r["unconfirmed_reason"])
 
     rows.sort(key=lambda r: (r["expected_at"] or "", r["kind"], r["booking_id"] or r["draft_id"], r["room_index"]))
     return {"date": str(day), "is_today": day == today, "rows": rows, "summary": _summary(rows)}
+
+
+def _moment(s):
+    try:
+        return datetime.fromisoformat(s).replace(tzinfo=None) if s else None
+    except ValueError:
+        return None
 
 
 def _summary(rows) -> dict:
@@ -240,14 +252,18 @@ def _summary(rows) -> dict:
     for r in rows:
         t = by_type.setdefault(r["room_type_name"] or "Unknown type",
                                {"room_type": r["room_type_name"] or "Unknown type",
-                                "rooms": 0, "to_arrive": 0, "unconfirmed": 0, "no_room_free": 0})
+                                "rooms": 0, "to_arrive": 0, "unconfirmed": 0, "no_room_free": 0,
+                                "not_free_in_time": 0})
         t["rooms"] += 1
         if r["status"] != "arrived":
             t["to_arrive"] += 1
             if r["status"] == "unconfirmed":
                 t["unconfirmed"] += 1
-            if r["suggested_reason"] == "none free":
+            if r["status"] != "arrived" and r["suggested_room"] is None and r["room_type_id"] \
+                    and r["suggested_reason"] not in ("date has passed",):
                 t["no_room_free"] += 1
+            if r.get("suggested_tight"):
+                t["not_free_in_time"] += 1           # v8z.10
     return {
         "bookings": len(stays),
         "rooms": len(rows),
