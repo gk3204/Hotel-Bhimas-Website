@@ -1729,6 +1729,11 @@ def return_excess(data: ExcessReturnRequest, db: Session = Depends(get_db),
     # credit while another still owes, and returning cash on the first while the second is unpaid
     # would hand back money the hotel is still owed.
     _folios = folio_resolver.folios_for_booking(db, data.booking_id)
+    # v8z.11: ...except when a room with its OWN bill is leaving. The checkout asks that room to return
+    # its own excess, and this refused because the rooms staying still owe - the room could not leave.
+    if data.room_ids and folio_resolver.is_per_room(booking):
+        _items = {i.booking_item_id for i in booking.booking_items if i.room_id in set(data.room_ids)}
+        _folios = [f for f in _folios if f.booking_item_id in _items and f.status == "open"]
     folio = next((f for f in _folios if f.status == "open"), None)
     if not folio:
         raise HTTPException(status_code=409, detail="No open folio for this booking")
@@ -1760,24 +1765,50 @@ def return_excess(data: ExcessReturnRequest, db: Session = Depends(get_db),
             _postings.append((_f, _part))
 
     # Plan the allocation first (no side effects until it fully covers the excess).
-    candidates = (db.query(Payment)
+    #
+    # v8z.11 (prod #602): a payment that had Rs 1 returned was skipped for good, so the Rs 2,740 still due
+    # back on the stay's only payment could not be returned at all. A second return adds to the first when
+    # it is the same kind: a payment holds ONE refund (mode, shift, time), so cash must be in the same
+    # open shift - the drawer counts it there - and upi / bank the same mode on the same day.
+    _now_shift = _open_shift(db) if data.mode == "cash" else None
+
+    def _already(p) -> float:
+        return float(p.refund_amount or 0) if p.refund_status == "completed" else 0.0
+
+    def _can_add(p) -> bool:
+        if p.refund_status in (None, "failed"):
+            return True
+        if p.refund_status != "completed" or (p.refund_mode or "") != data.mode:
+            return False
+        if data.mode == "cash":
+            return p.refund_shift_id == (_now_shift.id if _now_shift else None)
+        return bool(p.refunded_at) and clock.business_date_of(p.refunded_at) == clock.business_today()
+
+    _desk_paid = (db.query(Payment)
                   .filter(Payment.booking_id == data.booking_id,
                           Payment.gateway == "desk",
                           Payment.status == "paid")
-                  .filter((Payment.refund_status.is_(None)) | (Payment.refund_status == "failed"))
                   .order_by(Payment.created_at.desc(), Payment.payment_id.desc())
                   .all())
+    # untouched payments first, so a second return is only used when it is needed
+    candidates = sorted((p for p in _desk_paid if _can_add(p)), key=lambda p: _already(p) > 0)
     allocations = []
     remaining = excess
     for p in candidates:
         if remaining <= 0:
             break
-        take = round(min(remaining, float(p.amount or 0)), 2)
+        take = round(min(remaining, float(p.amount or 0) - _already(p)), 2)
         if take <= 0:
             continue
         allocations.append((p, take))
         remaining = round(remaining - take, 2)
     if remaining > 0:
+        if any(p not in candidates for p in _desk_paid):
+            raise HTTPException(
+                status_code=409,
+                detail=f"₹{excess:,.2f} is due back, but this stay's payment already had a refund in another "
+                       f"shift or another mode, so a second one cannot be added to it. Return it the same way as "
+                       f"the first refund, or ask an admin to check the guest out with an override")
         raise HTTPException(
             status_code=409,
             detail=f"Excess ₹{excess:,.2f} exceeds refundable desk payments — "
@@ -1797,8 +1828,10 @@ def return_excess(data: ExcessReturnRequest, db: Session = Depends(get_db),
         shift = _open_shift(db) if data.mode == "cash" else None
         alloc_out = []
         for p, take in allocations:
-            p.refund_id = f"DESK-{uuid.uuid4().hex[:8].upper()}"
-            p.refund_amount = Decimal(str(take))
+            _before = _already(p)                             # v8z.11: 0, or what was returned earlier
+            if not _before:
+                p.refund_id = f"DESK-{uuid.uuid4().hex[:8].upper()}"
+            p.refund_amount = Decimal(str(round(_before + take, 2)))
             p.refund_status = "completed"
             p.refund_reason = "Excess deposit return"
             p.refund_mode = data.mode

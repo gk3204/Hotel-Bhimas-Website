@@ -273,11 +273,26 @@ def _bill_one(db: Session, booking_id: int, *, now, cfg) -> dict:
             # window (or have already gone home) - charging the family for all of them would be
             # plainly wrong, and is exactly the "same rules, per room" case.
             _overdue = overdue_items(db, booking, now=now, cfg=cfg)
-            posted = room_posting.post_room_nights(
-                db, booking, folio, old_co, new_co, user=None,
-                posting_reason=room_posting.REASON_OVERSTAY,
-                price_mode=room_posting.PRICE_QUOTE, recompute=False,
-                only_items=sorted({i.booking_item_id for i in _overdue}) or None)
+            # v8z.11 (prod #1840, 27-29 Nov): each room from ITS OWN check-out. This posted the night
+            # [booking.check_out, +1) for every overdue room - but booking.check_out is the LATEST room's,
+            # so once room 57 had overstayed to the 29th, room 3 (due out the 28th) was billed the 29th,
+            # never the 28th, and its check-out jumped two days.
+            _by_co = {}
+            for _it in _overdue:
+                _by_co.setdefault(_it.check_out or old_co, []).append(_it)
+            _billed_items = []
+            for _co, _its in (sorted(_by_co.items()) if _by_co else [(old_co, [])]):
+                _p = room_posting.post_room_nights(
+                    db, booking, folio, _co, _co + timedelta(days=1), user=None,
+                    posting_reason=room_posting.REASON_OVERSTAY,
+                    price_mode=room_posting.PRICE_QUOTE, recompute=False,
+                    only_items=sorted({i.booking_item_id for i in _its}) or None)
+                if _p["posted"]:
+                    posted["posted"] = posted["posted"] + list(_p["posted"])
+                    posted["amount"] = round(posted["amount"] + float(_p.get("amount") or 0), 2)
+                    _billed_items += _its
+            # only the rooms whose night was actually posted move on (a reversed night stays reversed)
+            _overdue = _billed_items if _by_co else _overdue
 
             # ⚠️ Nothing posted means this night's slot is already taken — and because the
             # unique index ignores `void`, "taken" includes a night the OWNER HAS JUST
@@ -301,7 +316,7 @@ def _bill_one(db: Session, booking_id: int, *, now, cfg) -> dict:
         for _it in (_overdue or []):
             if _it.original_check_out is None:
                 _it.original_check_out = _it.check_out or old_co
-            _it.check_out = new_co
+            _it.check_out = (_it.check_out or old_co) + timedelta(days=1)    # v8z.11: ONE day, its own
             _it.checkout_extended_until = None
         sync_booking_from_items(booking)
         if not _overdue:
@@ -397,9 +412,16 @@ def sweep_overstays(db: Session, *, now=None, dry_run=False, generated_by="sched
     try:
         # Cheap pre-filter, then the exact test per booking. `check_out <= today` cannot miss
         # anyone: the real moment is always on or after that date.
+        # v8z.11 (prod #1840): or ANY room still in whose own check-out has come. booking.check_out is the
+        # latest room's, so after one room overstayed, the other room's overdue night waited for the next
+        # day's date (room 3, due 28 Nov 10:03, was billed at 00:01 on the 29th).
+        from models import BookingItem
+        _due_ids = {bid for (bid,) in db.query(BookingItem.booking_id).filter(
+            BookingItem.checked_in_at.isnot(None), BookingItem.checked_out_at.is_(None),
+            BookingItem.check_out <= now.date()).distinct().all()}
         candidates = (db.query(Booking)
                         .filter(Booking.status == "checked_in",
-                                Booking.check_out <= now.date())
+                                (Booking.check_out <= now.date()) | (Booking.booking_id.in_(_due_ids or {-1})))
                         .all())
         for b in candidates:
             st = overstay_state(db, b, now=now, cfg=cfg)

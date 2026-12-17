@@ -373,6 +373,8 @@ class ExcessReturnRequest(BaseModel):
     # v7j: a booking paid (partly) by BANK transfer needs the owner's code to hand money back
     otp_id: Optional[int] = None
     otp_code: Optional[str] = Field(None, max_length=10)
+    # v8z.11: bill-by-room only - the room(s) leaving now; their own bills' credit is returned
+    room_ids: Optional[List[int]] = Field(None, max_length=40)
 
 
 class DeskCollectRequest(BaseModel):

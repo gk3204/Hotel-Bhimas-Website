@@ -2223,7 +2223,9 @@ def _release_never_arrived(db: Session, booking: Booking, folios: list, user) ->
     ids = {i.booking_item_id for i in lines}
     fids = [f.id for f in folios]
     voided = 0.0
-    if fids:
+    # v8z.11: an OTA stay is prepaid to the channel and billed in full (v7j, "amount won't be returned").
+    # Reversing its missing rooms left a credit the desk has no way to return, so nobody could leave.
+    if fids and not _is_ota_prepaid(db, booking):
         for c in db.query(FolioCharge).filter(FolioCharge.folio_id.in_(fids),
                                               FolioCharge.booking_item_id.in_(ids),
                                               FolioCharge.type == "room",
@@ -2383,9 +2385,22 @@ def check_out(data: CheckoutRequest, db: Session = Depends(get_db),
         if balance != 0 and not pay_later:
             if not data.override:
                 if balance < 0:
+                    _why = ""
+                    if _released and company_transfer is None:
+                        # v8z.11 (prod #602: 7 rooms booked and paid, 5 came): taking the missing rooms off
+                        # the bill is what makes the overpayment, and this refusal rolled it back - so the
+                        # bill showed Rs 0, "return the excess" had nothing to return, and the guests could
+                        # not leave. Keep the release: the bill then shows the credit that is being asked for.
+                        _n = sum(x["quantity"] for x in _released)
+                        _why = (f". {_n} room(s) of this booking never came and were taken off the bill. "
+                                f"If the hotel keeps that money instead, post it on the bill as a charge")
+                        db.commit()
+                        write_audit(db, user, "reception.never_arrived_released", "booking", booking.booking_id,
+                                    after={"released_never_arrived": _released, "overpaid": -balance},
+                                    client="desktop", commit=True)
                     raise HTTPException(
                         status_code=409,
-                        detail=f"Guest has overpaid ₹{-balance:,.2f} — return the excess before checkout")
+                        detail=f"Guest has overpaid ₹{-balance:,.2f} — return the excess before checkout{_why}")
                 raise HTTPException(
                     status_code=409,
                     detail=f"Folio balance is ₹{balance:,.2f} — settle it before checkout (or use an admin override)")
@@ -2844,7 +2859,9 @@ def early_checkout(data: EarlyCheckoutRequest, db: Session = Depends(get_db),
         if new_co >= booking.check_out:
             raise HTTPException(
                 status_code=409,
-                detail="That date is not before the booked check-out — nothing to shorten")
+                detail="There is no unused night to drop: the guest stayed past their check-out time, so "
+                       "tonight counts as stayed. If that night should not be charged, reverse the overstay "
+                       "night or give a discount, then check out")
 
         nights_dropped = (booking.check_out - new_co).days
         # Unused booked room-nights: non-voided room lines dated on/after the new check-out.
