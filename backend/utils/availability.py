@@ -224,7 +224,7 @@ def alternate_plan(db, check_in, check_out, holds=None, exclude_ota_booking_id=N
         t = rt.room_type_id
         own_free[t] = (int(rt.total_rooms or 0) - int(booked_qty(db, t, check_in, check_out))
                        - int(out_of_service_count(db, t)) - int(holds.get(t, 0)))
-    blocked = {t for t in involved if _type_blocked(db, t, check_in, check_out)}
+    blocked = set()     # v8z.12: date blocks close the website only (routers/bookings.py), not the rooms
     lent, pair = {}, {}
     for y in sorted(lenders):
         need = max(0, -own_free.get(y, 0))

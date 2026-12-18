@@ -115,7 +115,7 @@ def desk_availability(
         inactive = int(_fr["inactive"])
         held = int(_fr["held"])
         lent = int(_fr["lent"])          # v7b
-        available = 0 if blk else max(0, int(_fr["available"]))
+        available = max(0, int(_fr["available"]))      # v8z.12: a block closes the website only
         rows.append({
             "room_type_id": rt.room_type_id,
             "room_type_name": rt.name,
@@ -133,11 +133,14 @@ def desk_availability(
             "alt_lent": lent,
             "alt_free": int(_fr["alt_free"]),
             # v8m (owner): rooms reception may still book beyond "available" (overbooking switched on)
-            "overbook_allowed": bool(rt.allow_overbooking) and not blk,
-            "overbook_extra": 0 if blk else availability.overbook_extra(rt, int(_fr["available"])),
+            "overbook_allowed": bool(rt.allow_overbooking),
+            "overbook_extra": availability.overbook_extra(rt, int(_fr["available"])),
             "available": available,
-            "blocked": bool(blk),
-            "block_reason": blk.reason if blk else None,
+            # v8z.12: the desk is never blocked (its "Blocked" label meant "cannot book"); the website is
+            "blocked": False,
+            "block_reason": None,
+            "website_blocked": bool(blk),
+            "website_block_reason": (blk.reason or "blocked") if blk else None,
         })
     return {"check_in": str(ci), "check_out": str(co), "room_types": rows,
             # b5: rooms on unconfirmed OTA drafts whose room type could not be identified. They
@@ -209,6 +212,11 @@ def create_desk_booking(data: DeskBookingCreate, db: Session = Depends(get_db),
         _alt_notes = []   # v7b
         _alt_approved = False   # v7g
         _overbooked = []   # v8m
+        # v8z.12 (owner, 18 Dec - 29 MakeMyTrip / Goibibo / Yatra drafts for 19-21 Dec refused "not available ...
+        # Reason: blocked"): a blocked date stops NEW sales here (walk-in, agent, phone). An OTA booking was sold
+        # by the channel already - refusing it does not unsell it, it only keeps the guest off the board. It is
+        # taken like any other booking: the free rooms, then the type's overbooking allowance, still decide.
+        _ota_sale = bool(getattr(data, "ota_booking_id", None)) and ota_service.is_ota_source(booking_source, db)
         for item in data.rooms:
             rt = db.query(RoomType).filter(
                 RoomType.room_type_id == item.room_type_id,
@@ -217,10 +225,14 @@ def create_desk_booking(data: DeskBookingCreate, db: Session = Depends(get_db),
             if not rt:
                 raise HTTPException(status_code=400, detail=f"Room type {item.room_type_id} not available")
 
+            # v8z.12 (owner, 18 Dec: "block dates should be applicable only to website bookings"): 29 MakeMyTrip /
+            # Goibibo / Yatra drafts for 19-21 Dec were refused "not available ... Reason: blocked". A block closes
+            # the WEBSITE (routers/bookings.py); every desk booking - walk-in, agent, phone, OTA confirm - goes
+            # through it, and the free rooms, then the type's overbooking allowance, still decide.
             blk = _blocked(db, item.room_type_id, data.check_in, data.check_out)
             if blk:
-                raise HTTPException(status_code=409,
-                                    detail=f"{rt.name} not available for selected dates. Reason: {blk.reason or 'blocked'}")
+                _alt_notes.append(f"{rt.name}: {blk.date:%d %b} is blocked for the website"
+                                  + (f" ({blk.reason})" if blk.reason else ""))
 
             # F-08: serialise this room type's capacity decision before reading it. Without this the
             # row lock below has nothing to lock (the competing bookings do not exist yet) and
@@ -3174,8 +3186,7 @@ def shift_room(data: RoomShiftRequest, db: Session = Depends(get_db),
             """Why the guest cannot be RE-TYPED into the target type for the remaining dates, or None."""
             if today >= booking.check_out:
                 return None
-            if _blocked(db, new_type.room_type_id, today, booking.check_out):
-                return f"{new_type.name} is blocked for the remaining dates"
+            # v8z.12: a date block closes the website only - an in-house guest can still be re-typed
             # v7f: not this booking itself; v7b alternates; v7v the tightest night
             if int(availability.free_rooms(db, new_type.room_type_id, today, booking.check_out,
                                            total=new_type.total_rooms, lock=True,
@@ -3504,9 +3515,7 @@ def extend_stay(data: ExtendStayRequest, db: Session = Depends(get_db),
         for rt_id, qty in need.items():
             rt = db.query(RoomType).filter(RoomType.room_type_id == rt_id).first()
             name = rt.name if rt else f"type {rt_id}"
-            if _blocked(db, rt_id, old_co, new_co):
-                raise HTTPException(status_code=409,
-                                    detail=f"{name} is blocked for the extra nights")
+            # v8z.12: a date block closes the website only - an in-house guest can still extend
             # v7f not itself; b5 an unconfirmed OTA guest's night; v7b alternates; v7v night by night
             free = int(availability.free_rooms(db, rt_id, old_co, new_co, total=(rt.total_rooms if rt else 0),
                                                lock=True, exclude_booking_id=booking.booking_id,
